@@ -8,6 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;900&family=Fredoka:wght@500;600;700&display=swap" rel="stylesheet">
+  <script src="https://cdn.jsdelivr.net/npm/webaudio-tinysynth@1.1.3/webaudio-tinysynth.js"></script>
   <style>
     /* ==========================================================================
        CSS VARIABLES & THEME TOKENS
@@ -161,6 +162,7 @@
       justify-content: space-between;
       align-items: center;
       gap: 8px;
+      flex-wrap: wrap;
     }
 
     .pill-btn {
@@ -1175,7 +1177,8 @@
     <section id="title-screen" class="screen active">
       <div class="title-top-bar">
         <button class="pill-btn" id="btn-open-study-title">📜 Study Scroll (1st–31st)</button>
-        <div style="display:flex; gap:6px;">
+        <div style="display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end;">
+          <button class="pill-btn" id="btn-toggle-bgm-title">🎵 BGM: ON</button>
           <button class="pill-btn" id="btn-toggle-sfx-title">🔊 SFX: ON</button>
           <button class="pill-btn" id="btn-toggle-voice-title">🗣️ Voice: ON</button>
         </div>
@@ -1236,6 +1239,7 @@
         <div class="floor-banner" id="hud-floor-title">Act I: Crypt of Beginnings (1st–10th)</div>
         <div class="hud-controls">
           <button class="icon-btn" id="btn-open-study-hud" title="Open Study Scroll">📜<span class="scroll-label-hide"> Scroll</span></button>
+          <button class="icon-btn" id="btn-toggle-bgm-hud" title="Toggle Background Music">🎵</button>
           <button class="icon-btn" id="btn-toggle-sfx-hud" title="Toggle Sound Effects">🔊</button>
           <button class="icon-btn" id="btn-toggle-voice-hud" title="Toggle Pronunciation Voice">🗣️</button>
           <button class="icon-btn" id="btn-quit-title" title="Return to Title">🏠</button>
@@ -1300,10 +1304,10 @@
             </div>
             <div class="bar-track">
               <div class="bar-fill-hp" id="boss-hp-bar" style="width:100%;"></div>
-              <div class="bar-text" id="boss-hp-text">100 / 100 HP</div>
+              <div class="bar-text" id="boss-hp-text">80 / 80 HP</div>
             </div>
             <div class="sub-stat-row">
-              <span class="intent-pill" id="boss-intent-pill">⚔️ Strikes in 2 misses</span>
+              <span class="intent-pill" id="boss-intent-pill">⚔️ Strikes in 3 misses</span>
             </div>
           </div>
         </div>
@@ -1362,7 +1366,7 @@
         </div>
         <p id="event-modal-desc" style="font-size:0.92rem; color:#e2e8f0; line-height:1.4;"></p>
         <div id="event-modal-body"></div>
-        <div id="event-modal-actions" style="display:flex; justify-content:center; gap:10px; margin-top:6px;"></div>
+        <div id="event-modal-actions" style="display:flex; justify-content:center; gap:10px; margin-top:6px; flex-wrap:wrap;"></div>
       </div>
     </div>
   </div>
@@ -1419,7 +1423,7 @@
         title: "Act I: The Crypt of Beginnings (1st–10th)",
         shortTitle: "Part 1: Crypt of Beginnings",
         bossName: "Goblin King Decimus",
-        bossMaxHp: 100,
+        bossMaxHp: 80,
         bossAtkAdventure: 10,
         bossAtkPractice: 6,
         bossSvg: `
@@ -1447,7 +1451,7 @@
         title: "Act II: The Caverns of Teens (11th–20th)",
         shortTitle: "Part 2: Caverns of Teens",
         bossName: "Stone Golem Viginti",
-        bossMaxHp: 130,
+        bossMaxHp: 90,
         bossAtkAdventure: 13,
         bossAtkPractice: 8,
         bossSvg: `
@@ -1470,7 +1474,7 @@
         title: "Act III: The Citadel of Thirty-One (21st–31st)",
         shortTitle: "Part 3: Citadel of Thirty-One",
         bossName: "Chronos Dragon Kalendar",
-        bossMaxHp: 160,
+        bossMaxHp: 105,
         bossAtkAdventure: 16,
         bossAtkPractice: 10,
         bossSvg: `
@@ -1546,13 +1550,20 @@
     ];
 
     /* ==========================================================================
-       3. WEB AUDIO SYNTHESIZER & SPEECH PRONUNCIATION ENGINE
+       3. WEB AUDIO SYNTHESIZER, MIDI BGM ("attack 1.mid") & SPEECH ENGINE
        ========================================================================== */
     class SoundEngine {
       constructor() {
         this.ctx = null;
         this.sfxEnabled = true;
         this.voiceEnabled = true;
+        this.bgmEnabled = true;
+        this.bgmSynth = null;
+        this.bgmBuffer = null;
+        this.bgmFetchPromise = null;
+        this.bgmLoaded = false;
+        this.bgmStarted = false;
+        this.bgmVolume = 0.30; // 30% volume background music
       }
 
       ensureCtx() {
@@ -1561,7 +1572,123 @@
           if (AudioCtx) this.ctx = new AudioCtx();
         }
         if (this.ctx && this.ctx.state === "suspended") {
-          this.ctx.resume();
+          this.ctx.resume().catch(() => {});
+        }
+        this.initMidiBgm();
+      }
+
+      async preloadMidiFile() {
+        if (this.bgmBuffer) return this.bgmBuffer;
+        if (this.bgmFetchPromise) return this.bgmFetchPromise;
+
+        // Try URL-encoded and plain relative paths for GitHub Pages compatibility
+        const candidates = [
+          "./attack%201.mid",
+          "attack%201.mid",
+          "./attack 1.mid",
+          "attack 1.mid",
+          "./Attack%201.mid",
+          "./attack%201.MID"
+        ];
+
+        this.bgmFetchPromise = (async () => {
+          for (const url of candidates) {
+            try {
+              const res = await fetch(url);
+              if (res.ok) {
+                const buf = await res.arrayBuffer();
+                if (buf && buf.byteLength > 0) {
+                  this.bgmBuffer = buf;
+                  this.loadBufferIntoSynth();
+                  if (this.bgmEnabled) {
+                    this.ensureBgmPlaying();
+                  }
+                  return buf;
+                }
+              }
+            } catch (e) {
+              // Try next candidate path
+            }
+          }
+          console.warn("Could not load 'attack 1.mid'. Ensure it is in the same folder as the HTML file on GitHub.");
+          return null;
+        })();
+
+        return this.bgmFetchPromise;
+      }
+
+      loadBufferIntoSynth() {
+        if (!this.bgmSynth || !this.bgmBuffer || this.bgmLoaded) return;
+        try {
+          this.bgmSynth.loadMIDI(this.bgmBuffer);
+          this.bgmSynth.setLoop(1);
+          this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
+          this.bgmLoaded = true;
+        } catch (e) {
+          console.warn("MIDI load error:", e);
+        }
+      }
+
+      initMidiBgm() {
+        if (typeof WebAudioTinySynth === "undefined") return;
+
+        if (!this.bgmSynth) {
+          try {
+            this.bgmSynth = new WebAudioTinySynth({ voices: 64, quality: 1 });
+            this.bgmSynth.setLoop(1);
+            this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
+          } catch (e) {
+            return;
+          }
+        }
+
+        if (this.bgmBuffer) {
+          this.loadBufferIntoSynth();
+        } else {
+          this.preloadMidiFile();
+        }
+      }
+
+      ensureBgmPlaying() {
+        this.initMidiBgm();
+        if (!this.bgmSynth) return;
+
+        try {
+          const mCtx = (this.bgmSynth.getAudioContext && this.bgmSynth.getAudioContext()) || this.bgmSynth.actx;
+
+          const startWhenRunning = () => {
+            if (!this.bgmLoaded || !this.bgmEnabled) return;
+            this.bgmSynth.setLoop(1);
+            this.bgmSynth.setMasterVol(this.bgmVolume);
+            const st = this.bgmSynth.getPlayStatus ? this.bgmSynth.getPlayStatus() : { play: 0 };
+            if (!this.bgmStarted || !st.play) {
+              this.bgmSynth.playMIDI();
+              this.bgmStarted = true;
+            }
+          };
+
+          if (mCtx && mCtx.state !== "running") {
+            mCtx.resume().then(() => {
+              if (mCtx.state === "running") {
+                startWhenRunning();
+              }
+            }).catch(() => {});
+          } else {
+            startWhenRunning();
+          }
+        } catch (e) {}
+      }
+
+      setBgmEnabled(enabled) {
+        this.bgmEnabled = enabled;
+        this.ensureCtx();
+        if (this.bgmSynth) {
+          try {
+            this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
+            if (this.bgmEnabled) {
+              this.ensureBgmPlaying();
+            }
+          } catch (e) {}
         }
       }
 
@@ -1667,8 +1794,8 @@
       heroShield: 0,
       gold: 20,
       relics: [],
-      bossHp: 100,
-      bossMaxHp: 100,
+      bossHp: 80,
+      bossMaxHp: 80,
       bossDefeatedEarly: false,
       missesUntilAttack: 3,
       combo: 0,
@@ -1735,7 +1862,7 @@
     function triggerShake(heavy = false) {
       const cls = heavy ? "shake-heavy" : "shake-light";
       elAppStage.classList.remove("shake-light", "shake-heavy");
-      void elAppStage.offsetWidth; // force reflow
+      void elAppStage.offsetWidth;
       elAppStage.classList.add(cls);
     }
 
@@ -1789,10 +1916,13 @@
     }
 
     function updateAudioButtons() {
+      const bgmTextTitle = sound.bgmEnabled ? "🎵 BGM: ON" : "🔇 BGM: OFF";
       const sfxTextTitle = sound.sfxEnabled ? "🔊 SFX: ON" : "🔇 SFX: OFF";
       const voiceTextTitle = sound.voiceEnabled ? "🗣️ Voice: ON" : "🤐 Voice: OFF";
+      document.getElementById("btn-toggle-bgm-title").textContent = bgmTextTitle;
       document.getElementById("btn-toggle-sfx-title").textContent = sfxTextTitle;
       document.getElementById("btn-toggle-voice-title").textContent = voiceTextTitle;
+      document.getElementById("btn-toggle-bgm-hud").textContent = sound.bgmEnabled ? "🎵" : "🔇";
       document.getElementById("btn-toggle-sfx-hud").textContent = sound.sfxEnabled ? "🔊" : "🔇";
       document.getElementById("btn-toggle-voice-hud").textContent = sound.voiceEnabled ? "🗣️" : "🤐";
     }
@@ -1906,6 +2036,7 @@
       }
       return copy;
     }
+
     function setupFloor(actIndex, isNewWave = false) {
       state.currentAct = actIndex;
       const act = ACTS_DATA[actIndex];
@@ -2295,19 +2426,23 @@
     }
 
     function checkFloorCompletion() {
-      // Immediate victory as soon as Boss reaches 0 HP!
+      // Immediate victory as soon as Boss reaches 0 HP
       if (state.bossHp <= 0) {
         state.inputLocked = true;
         setTimeout(() => handleFloorVictory(), 650);
         return;
       }
 
-      // If all pairs on the board are matched while Boss still has HP > 0, reshuffle a fresh round!
+      // Board Clear Finisher: matching all pairs in the current part finishes off any remaining Boss HP
       if (state.matchedPairs >= state.totalPairs) {
         state.inputLocked = true;
         setTimeout(() => {
-          setupFloor(state.currentAct, true);
-        }, 700);
+          animateHeroAttack();
+          damageBoss(state.bossHp, "#ffd166");
+          showToast("✨ Board Cleared! Final blow vanquishes the Boss!");
+          updateHUD();
+          setTimeout(() => handleFloorVictory(), 650);
+        }, 420);
       }
     }
 
@@ -2397,11 +2532,11 @@
       bodyEl.innerHTML = "";
       actionsEl.innerHTML = "";
 
-      // Check if Campaign continues to next Act
-      if (state.isCampaign && state.currentAct < 2) {
+      // Progress from Part 1 -> Part 2 -> Part 3
+      if (state.currentAct < 2) {
         const nextAct = ACTS_DATA[state.currentAct + 1];
         titleEl.textContent = `🏆 ${act.shortTitle} Cleared!`;
-        descEl.textContent = `You defeated ${act.bossName} and mastered every ordinal! Choose 1 permanent Relic before entering ${nextAct.shortTitle}:`;
+        descEl.textContent = `You defeated ${act.bossName} and mastered every ordinal! Choose 1 permanent Relic to advance into ${nextAct.shortTitle}:`;
 
         const availableRelics = RELIC_POOL.filter(r => !hasRelic(r.id));
         const choices = shuffleArray(availableRelics).slice(0, 3);
@@ -2421,20 +2556,18 @@
             state.relics.push(relic);
             sound.orbSparkle();
             elEventModal.classList.remove("open");
-            setupFloor(state.currentAct + 1);
+            setupFloor(state.currentAct + 1, false);
           });
           grid.appendChild(card);
         });
 
         bodyEl.appendChild(grid);
       } else {
-        // Final Campaign Victory OR Single-Act Practice Victory
-        titleEl.textContent = state.isCampaign
-          ? "👑 GRAND CHAMPION OF THE CALENDAR!"
-          : `🏆 ${act.shortTitle} Mastered!`;
+        // Final Victory after clearing Part 3 (21st - 31st)
+        titleEl.textContent = "👑 GRAND CHAMPION OF THE CALENDAR!";
         descEl.textContent = state.isCampaign
           ? "Incredible! You conquered all three dungeon acts and mastered every English ordinal from 1st (first) to 31st (thirty-first)!"
-          : `You defeated ${act.bossName} and matched every single ordinal pair in ${act.shortTitle}!`;
+          : `You defeated ${act.bossName} and mastered every ordinal from 21st (twenty-first) to 31st (thirty-first)!`;
 
         const btnHome = document.createElement("button");
         btnHome.className = "btn-primary-run";
@@ -2468,7 +2601,7 @@
       btnRetry.addEventListener("click", () => {
         elEventModal.classList.remove("open");
         state.heroHp = state.heroMaxHp;
-        setupFloor(state.currentAct);
+        setupFloor(state.currentAct, false);
       });
 
       const btnTitle = document.createElement("button");
@@ -2531,6 +2664,11 @@
     });
 
     // Audio Toggles (Title + HUD)
+    function toggleBgm() {
+      sound.setBgmEnabled(!sound.bgmEnabled);
+      updateAudioButtons();
+      if (sound.sfxEnabled) sound.flip();
+    }
     function toggleSfx() {
       sound.sfxEnabled = !sound.sfxEnabled;
       updateAudioButtons();
@@ -2542,10 +2680,22 @@
       if (sound.voiceEnabled) sound.speakWord("first");
     }
 
+    document.getElementById("btn-toggle-bgm-title").addEventListener("click", toggleBgm);
+    document.getElementById("btn-toggle-bgm-hud").addEventListener("click", toggleBgm);
     document.getElementById("btn-toggle-sfx-title").addEventListener("click", toggleSfx);
     document.getElementById("btn-toggle-sfx-hud").addEventListener("click", toggleSfx);
     document.getElementById("btn-toggle-voice-title").addEventListener("click", toggleVoice);
     document.getElementById("btn-toggle-voice-hud").addEventListener("click", toggleVoice);
+
+    // Unlock audio context & start looping "attack 1.mid" on first user interaction
+    const unlockBgmOnGesture = () => {
+      sound.ensureCtx();
+      sound.ensureBgmPlaying();
+    };
+    window.addEventListener("pointerdown", unlockBgmOnGesture);
+    window.addEventListener("touchstart", unlockBgmOnGesture, { passive: true });
+    window.addEventListener("click", unlockBgmOnGesture);
+    window.addEventListener("keydown", unlockBgmOnGesture);
 
     // Return to Title Screen
     document.getElementById("btn-quit-title").addEventListener("click", () => {
@@ -2558,6 +2708,7 @@
     window.addEventListener("DOMContentLoaded", () => {
       buildStudyScroll();
       updateAudioButtons();
+      sound.preloadMidiFile();
     });
   </script>
 </body>
