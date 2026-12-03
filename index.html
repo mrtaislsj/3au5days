@@ -1369,6 +1369,9 @@
         <div id="event-modal-actions" style="display:flex; justify-content:center; gap:10px; margin-top:6px; flex-wrap:wrap;"></div>
       </div>
     </div>
+
+    <!-- Hidden fallback MIDI picker if opened outside HTTP server (e.g. file://) -->
+    <input type="file" id="bgm-file-input" accept=".mid,.midi" style="display:none;" />
   </div>
 
   <script>
@@ -1561,9 +1564,11 @@
         this.bgmSynth = null;
         this.bgmBuffer = null;
         this.bgmFetchPromise = null;
+        this.bgmLoadFailed = false;
         this.bgmLoaded = false;
         this.bgmStarted = false;
         this.bgmVolume = 0.30; // 30% volume background music
+        this.bgmWatchdog = null;
       }
 
       ensureCtx() {
@@ -1574,35 +1579,67 @@
         if (this.ctx && this.ctx.state === "suspended") {
           this.ctx.resume().catch(() => {});
         }
-        this.initMidiBgm();
+      }
+
+      getCandidateMidiUrls() {
+        const urls = [
+          "./attack%201.mid",
+          "attack%201.mid",
+          "./attack 1.mid",
+          "attack 1.mid",
+          "./Attack%201.mid",
+          "Attack%201.mid",
+          "./attack%201.MID",
+          "./attack_1.mid",
+          "./attack1.mid",
+          "./music/attack%201.mid",
+          "./audio/attack%201.mid",
+          "./assets/attack%201.mid"
+        ];
+
+        // Also check GitHub Pages repository root if hosted in a subfolder
+        try {
+          if (window.location.hostname.endsWith("github.io")) {
+            const parts = window.location.pathname.split("/").filter(Boolean);
+            if (parts.length >= 1) {
+              const repoRoot = `/${parts[0]}`;
+              urls.push(
+                `${repoRoot}/attack%201.mid`,
+                `${repoRoot}/attack 1.mid`,
+                `${repoRoot}/Attack%201.mid`,
+                `${repoRoot}/attack_1.mid`
+              );
+            }
+          }
+        } catch (e) {}
+
+        return [...new Set(urls)];
+      }
+
+      isValidMidiBuffer(buf) {
+        if (!buf || buf.byteLength < 14) return false;
+        const h = new Uint8Array(buf.slice(0, 4));
+        // Check standard MIDI header magic bytes: "MThd" (0x4D 0x54 0x68 0x64)
+        return h[0] === 0x4d && h[1] === 0x54 && h[2] === 0x68 && h[3] === 0x64;
       }
 
       async preloadMidiFile() {
         if (this.bgmBuffer) return this.bgmBuffer;
         if (this.bgmFetchPromise) return this.bgmFetchPromise;
 
-        // Try URL-encoded and plain relative paths for GitHub Pages compatibility
-        const candidates = [
-          "./attack%201.mid",
-          "attack%201.mid",
-          "./attack 1.mid",
-          "attack 1.mid",
-          "./Attack%201.mid",
-          "./attack%201.MID"
-        ];
+        const candidates = this.getCandidateMidiUrls();
 
         this.bgmFetchPromise = (async () => {
           for (const url of candidates) {
             try {
-              const res = await fetch(url);
+              const res = await fetch(url, { cache: "no-cache" });
               if (res.ok) {
                 const buf = await res.arrayBuffer();
-                if (buf && buf.byteLength > 0) {
+                if (this.isValidMidiBuffer(buf)) {
                   this.bgmBuffer = buf;
-                  this.loadBufferIntoSynth();
-                  if (this.bgmEnabled) {
-                    this.ensureBgmPlaying();
-                  }
+                  this.bgmLoadFailed = false;
+                  await this.loadBufferIntoSynth();
+                  await this.ensureBgmPlaying();
                   return buf;
                 }
               }
@@ -1610,71 +1647,104 @@
               // Try next candidate path
             }
           }
-          console.warn("Could not load 'attack 1.mid'. Ensure it is in the same folder as the HTML file on GitHub.");
+          this.bgmLoadFailed = true;
+          console.warn("Could not load 'attack 1.mid' via HTTP. Click the BGM button to select it locally if needed.");
           return null;
         })();
 
         return this.bgmFetchPromise;
       }
 
-      loadBufferIntoSynth() {
-        if (!this.bgmSynth || !this.bgmBuffer || this.bgmLoaded) return;
-        try {
-          this.bgmSynth.loadMIDI(this.bgmBuffer);
-          this.bgmSynth.setLoop(1);
-          this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
-          this.bgmLoaded = true;
-        } catch (e) {
-          console.warn("MIDI load error:", e);
-        }
-      }
-
-      initMidiBgm() {
-        if (typeof WebAudioTinySynth === "undefined") return;
-
+      async ensureSynthReady() {
+        if (typeof WebAudioTinySynth === "undefined") return null;
         if (!this.bgmSynth) {
           try {
             this.bgmSynth = new WebAudioTinySynth({ voices: 64, quality: 1 });
-            this.bgmSynth.setLoop(1);
-            this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
           } catch (e) {
-            return;
+            return null;
           }
         }
+        if (typeof this.bgmSynth.ready === "function") {
+          try {
+            await this.bgmSynth.ready();
+          } catch (e) {}
+        }
+        this.bgmSynth.setLoop(1);
+        this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
+        return this.bgmSynth;
+      }
 
-        if (this.bgmBuffer) {
-          this.loadBufferIntoSynth();
-        } else {
-          this.preloadMidiFile();
+      async loadBufferIntoSynth() {
+        if (!this.bgmBuffer || this.bgmLoaded) return;
+        const synth = await this.ensureSynthReady();
+        if (!synth) return;
+        try {
+          synth.loadMIDI(this.bgmBuffer);
+          synth.setLoop(1);
+          synth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
+          this.bgmLoaded = true;
+        } catch (e) {
+          console.warn("MIDI parse error:", e);
         }
       }
 
-      ensureBgmPlaying() {
-        this.initMidiBgm();
-        if (!this.bgmSynth) return;
+      async loadMidiFromArrayBuffer(buf) {
+        if (!this.isValidMidiBuffer(buf)) return false;
+        this.bgmBuffer = buf;
+        this.bgmLoadFailed = false;
+        this.bgmLoaded = false;
+        this.bgmStarted = false;
+        await this.loadBufferIntoSynth();
+        await this.ensureBgmPlaying();
+        return this.bgmLoaded;
+      }
+
+      startWatchdog() {
+        if (this.bgmWatchdog) return;
+        this.bgmWatchdog = setInterval(() => {
+          if (!this.bgmEnabled || !this.bgmLoaded || !this.bgmSynth) return;
+          try {
+            const mCtx = (this.bgmSynth.getAudioContext && this.bgmSynth.getAudioContext()) || this.bgmSynth.actx;
+            if (mCtx && mCtx.state === "running") {
+              const st = this.bgmSynth.getPlayStatus ? this.bgmSynth.getPlayStatus() : { play: 0 };
+              if (!st.play) {
+                this.bgmSynth.setLoop(1);
+                this.bgmSynth.setMasterVol(this.bgmVolume);
+                this.bgmSynth.playMIDI();
+                this.bgmStarted = true;
+              }
+            }
+          } catch (e) {}
+        }, 1000);
+      }
+
+      async ensureBgmPlaying() {
+        if (!this.bgmBuffer && !this.bgmFetchPromise) {
+          this.preloadMidiFile();
+        }
+        const synth = await this.ensureSynthReady();
+        if (!synth) return;
+
+        if (this.bgmBuffer && !this.bgmLoaded) {
+          await this.loadBufferIntoSynth();
+        }
 
         try {
-          const mCtx = (this.bgmSynth.getAudioContext && this.bgmSynth.getAudioContext()) || this.bgmSynth.actx;
+          const mCtx = (synth.getAudioContext && synth.getAudioContext()) || synth.actx;
+          if (mCtx && mCtx.state !== "running") {
+            await mCtx.resume().catch(() => {});
+          }
 
-          const startWhenRunning = () => {
-            if (!this.bgmLoaded || !this.bgmEnabled) return;
-            this.bgmSynth.setLoop(1);
-            this.bgmSynth.setMasterVol(this.bgmVolume);
-            const st = this.bgmSynth.getPlayStatus ? this.bgmSynth.getPlayStatus() : { play: 0 };
+          synth.setLoop(1);
+          synth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
+
+          if (this.bgmLoaded && this.bgmEnabled && (!mCtx || mCtx.state === "running")) {
+            const st = synth.getPlayStatus ? synth.getPlayStatus() : { play: 0 };
             if (!this.bgmStarted || !st.play) {
-              this.bgmSynth.playMIDI();
+              synth.playMIDI();
               this.bgmStarted = true;
             }
-          };
-
-          if (mCtx && mCtx.state !== "running") {
-            mCtx.resume().then(() => {
-              if (mCtx.state === "running") {
-                startWhenRunning();
-              }
-            }).catch(() => {});
-          } else {
-            startWhenRunning();
+            this.startWatchdog();
           }
         } catch (e) {}
       }
@@ -1685,10 +1755,10 @@
         if (this.bgmSynth) {
           try {
             this.bgmSynth.setMasterVol(this.bgmEnabled ? this.bgmVolume : 0);
-            if (this.bgmEnabled) {
-              this.ensureBgmPlaying();
-            }
           } catch (e) {}
+        }
+        if (this.bgmEnabled) {
+          this.ensureBgmPlaying();
         }
       }
 
@@ -2664,7 +2734,31 @@
     });
 
     // Audio Toggles (Title + HUD)
+    const elBgmFileInput = document.getElementById("bgm-file-input");
+    elBgmFileInput.addEventListener("change", async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        const buf = await file.arrayBuffer();
+        const ok = await sound.loadMidiFromArrayBuffer(buf);
+        if (ok) {
+          sound.bgmEnabled = true;
+          updateAudioButtons();
+          showToast(`🎵 Playing "${file.name}" at 30% volume!`);
+        } else {
+          showToast("⚠️ Invalid MIDI file selected.");
+        }
+      } catch (err) {}
+      elBgmFileInput.value = "";
+    });
+
     function toggleBgm() {
+      // If MIDI failed to load over HTTP (e.g. file:// or path mismatch), offer file picker
+      if (sound.bgmLoadFailed && !sound.bgmLoaded) {
+        showToast("🎵 Select 'attack 1.mid' to start 30% BGM!");
+        elBgmFileInput.click();
+        return;
+      }
       sound.setBgmEnabled(!sound.bgmEnabled);
       updateAudioButtons();
       if (sound.sfxEnabled) sound.flip();
